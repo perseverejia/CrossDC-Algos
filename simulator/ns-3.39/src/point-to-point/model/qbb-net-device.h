@@ -118,6 +118,10 @@ public:
   void SetRxHook (Callback<bool, Ptr<NetDevice>, uint32_t, Ptr<Packet>, CustomHeader &> cb);
   // 带时长的队列暂停(到时自动恢复), 与基线广播 PFC(等 XON)语义隔离
   void PauseQueuesFor (uint32_t qIndex, uint32_t pauseUs);
+  // 端口级带时长暂停: 独立于队列级 PFC 状态(m_paused)与队列级定时暂停,
+  // 仅作用于数据队列 1..qCnt-1, 保留 q0 控制通道(PFC/CNP 发送不受阻, 防 RESUME 死锁);
+  // pauseUs=0 语义为立即解除(兜底, 防调用方误传 0 造成永久暂停)
+  void PausePortFor (uint32_t pauseUs);
   Address GetRemote (void) const;
   virtual void SetReceiveCallback (NetDevice::ReceiveCallback cb);
 
@@ -242,6 +246,10 @@ protected:
   // 通用设施: 接收钩子 + 带时长暂停的定时恢复事件
   Callback<bool, Ptr<NetDevice>, uint32_t, Ptr<Packet>, CustomHeader &> m_rxHook;
   EventId  m_pauseForResumeEvent[qCnt]; //< PauseQueuesFor 的定时恢复事件(per queue)
+  // 端口级暂停(独立状态, 与 m_paused 互不干扰): true 表示数据队列被端口级暂停
+  bool m_portPausedQ[qCnt];
+  EventId m_portResumeEvent;            //< PausePortFor 的定时恢复事件
+  void ResumePort (void);               //< 端口级暂停到期恢复(幂等, 无断言)
   /* State variable for rate-limited queues */
 
   //qcn

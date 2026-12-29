@@ -65,10 +65,10 @@ void Epfc::InstallAll(const NodeContainer &nodes, uint32_t periodUs,
 			if (qdev)
 				qdev->SetRxHook(MakeCallback(&Epfc::RelayRx));
 		}
-		// 普通交换机: 挂出队 trace(截取生成探测包)
+		// 普通交换机: 挂出队 trace(截取生成探测包); dev0 也是真实数据口, 不得跳过
 		if (ctx.isSwitch && !ctx.isDci)
 		{
-			for (uint32_t d = 1; d < nd; d++)
+			for (uint32_t d = 0; d < nd; d++)
 			{
 				Ptr<QbbNetDevice> qdev = DynamicCast<QbbNetDevice>(node->GetDevice(d));
 				if (qdev)
@@ -115,15 +115,15 @@ bool Epfc::RelayRx(Ptr<NetDevice> dev, uint32_t ifIndex,
 	{ // 定向 PFC(单播): 基线会永久暂停(死锁), 全部在此分流
 		Ptr<QbbNetDevice> qdev = DynamicCast<QbbNetDevice>(dev);
 		if (!ctx.isSwitch)
-		{ // 主机: 暂停并在 time(us) 后自动恢复
+		{ // 主机: 端口级暂停(数据队列 1..7), time(us) 后自动恢复
 			if (qdev)
-				qdev->PauseQueuesFor(ch.pfc.qIndex, ch.pfc.time);
+				qdev->PausePortFor(ch.pfc.time);
 			return true;
 		}
 		if (ctx.isDci && ch.m_ttl <= 1)
-		{ // 场景③: 对端 DCI 拦截, 暂停通往长链路的出口(收到它的 WAN 口)
+		{ // 场景③: 对端 DCI 拦截, 端口级暂停通往长链路的出口(收到它的 WAN 口)
 			if (qdev)
-				qdev->PauseQueuesFor(0, ch.pfc.time);
+				qdev->PausePortFor(ch.pfc.time);
 			return true;
 		}
 		// 中间交换机(TTL>1): 继续按 DIP 路由转发
@@ -206,7 +206,10 @@ void Epfc::TryProduce(uint32_t nodeId, uint32_t outPort,
 		MyPriorityTag pri;
 		pri.SetPriority(0); // q0 高优先级且免 admission(0xFA 同款手法)
 		np->AddPacketTag(pri);
-		SendViaRoute(nodeId, np, dst);
+		// 延迟一拍投递: 生成点在出队 trace 回调栈内, 同步发送会与当前设备的
+		// TransmitStart 重入冲突(q0 先抢占信道, 外层业务包丢包/断言);
+		// ScheduleNow 落在事件队列, 执行时外层已完成 TransmitStart(BUSY), 安全入队
+		Simulator::ScheduleNow(&Epfc::SendProbeDeferred, this, nodeId, np, dst);
 	}
 	static uint32_t genLogCnt = 0;
 	if ((genLogCnt++ % 200) == 0)
@@ -247,9 +250,14 @@ void Epfc::CalcScenario(uint32_t nodeId, uint32_t inPort, uint8_t key,
 	if (!sw)
 		return;
 	uint64_t cap = std::min(sw->m_mmu->xoff[inPort][0], sw->m_mmu->bufferPool);
-	bool selfCongested =
-	    ((double)sw->m_mmu->ingress_bytes[inPort][0] > m_thRatio * (double)cap);
+	// 数据流量记账在数据 PG(3-7); PG0 只承载探测包/CNP, 不反映数据积压
+	uint64_t inqBytes = 0;
+	for (uint32_t q = 3; q < 8; q++)
+		inqBytes += sw->m_mmu->ingress_bytes[inPort][q];
+	bool selfCongested = ((double)inqBytes > m_thRatio * (double)cap);
 	uint32_t g = CalcPauseUs(portRate, deltaQ);
+	if (g == 0)
+		return; // 暂停时长 <0.5us: 本周期不动作(避免 pauseUs=0 造成永久暂停)
 	Ptr<QbbNetDevice> inDev = DynamicCast<QbbNetDevice>(m_nodes[nodeId].node->GetDevice(inPort));
 	bool fromWan = (inDev && inDev->IsWanPort());
 	if (key == 0)
@@ -294,7 +302,7 @@ void Epfc::CalcScenario(uint32_t nodeId, uint32_t inPort, uint8_t key,
 				       Simulator::Now().GetTimeStep(), nodeId, inPort, sip, deltaQ, g);
 				Ptr<QbbNetDevice> qdev = DynamicCast<QbbNetDevice>(m_nodes[nodeId].node->GetDevice(inPort));
 				if (qdev)
-					qdev->PauseQueuesFor(0, g);
+					qdev->PausePortFor(g);
 			}
 			else
 			{
@@ -359,6 +367,12 @@ void Epfc::SendDirectedPfc(uint32_t srcNodeId, uint32_t dstIp,
 	SendViaRoute(srcNodeId, p, dstIp);
 }
 
+void Epfc::SendProbeDeferred(uint32_t nodeId, Ptr<Packet> p, uint32_t dstIp)
+{
+	// 延迟一拍探测包投递(修复出队 trace 回调栈内同步发送的重入冲突)
+	SendViaRoute(nodeId, p, dstIp);
+}
+
 bool Epfc::SendViaRoute(uint32_t srcNodeId, Ptr<Packet> p, uint32_t dstIp)
 {
 	Ptr<SwitchNode> sw = DynamicCast<SwitchNode>(m_nodes[srcNodeId].node);
@@ -392,12 +406,14 @@ void Epfc::PeriodicSample()
 		Ptr<SwitchNode> sw = DynamicCast<SwitchNode>(ctx.node);
 		if (!sw)
 			continue;
-		for (uint32_t port = 1; port < ctx.node->GetNDevices(); port++)
+		for (uint32_t port = 0; port < ctx.node->GetNDevices(); port++)
 		{
 			if (ctx.isDci)
 			{
-				// DCI: 统计入口端口队列(仅统计; 自挤压判据用实时值)
-				uint64_t q = sw->m_mmu->ingress_bytes[port][0];
+				// DCI: 统计入口端口数据队列 PG3-7 总和(仅统计; 自挤压判据用实时值)
+				uint64_t q = 0;
+				for (uint32_t qq = 3; qq < 8; qq++)
+					q += sw->m_mmu->ingress_bytes[port][qq];
 				ctx.deltaQ[port] = (int64_t)q - (int64_t)ctx.lastQ[port];
 				ctx.lastQ[port] = q;
 			}

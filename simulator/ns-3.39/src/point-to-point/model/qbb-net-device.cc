@@ -257,6 +257,7 @@ QbbNetDevice::QbbNetDevice()
 	for (uint32_t i = 0; i < qCnt; i++) {
 		m_paused[i] = false;
 		dummy_paused[i] = false;
+		m_portPausedQ[i] = false;
 		m_rdmaEQ->dummy_paused[i] = dummy_paused[i];
 	}
 	m_wanPort = false;           // 默认非长链路端口(workload 拓扑解析显式设置)
@@ -331,7 +332,11 @@ QbbNetDevice::DequeueAndTransmit(void)
 	if (m_txMachineState == BUSY) return;	// Quit if channel busy
 	Ptr<Packet> p;
 	if (m_node->GetNodeType() == 0) {
-		int qIndex = m_rdmaEQ->GetNextQindex(m_paused);
+		// 合并队列级(m_paused, 基线 PFC)与端口级(m_portPausedQ, 定时暂停)两个独立状态
+		bool effPaused[qCnt];
+		for (uint32_t q = 0; q < qCnt; q++)
+			effPaused[q] = m_paused[q] || m_portPausedQ[q];
+		int qIndex = m_rdmaEQ->GetNextQindex(effPaused);
 		// std::cout << "qIndex " << qIndex << std::endl;
 		if (qIndex != -1024) {
 			if (qIndex == -1) { // high prio
@@ -388,7 +393,11 @@ QbbNetDevice::DequeueAndTransmit(void)
 		return;
 	}
 	else {  //switch, doesn't care about qcn, just send
-		p = m_queue->DequeueRR(m_paused);		//this is round-robin
+		// 合并队列级与端口级两个独立暂停状态(端口暂停只作用于数据队列, q0 严格优先级分支不查 paused)
+		bool effPaused[qCnt];
+		for (uint32_t q = 0; q < qCnt; q++)
+			effPaused[q] = m_paused[q] || m_portPausedQ[q];
+		p = m_queue->DequeueRR(effPaused);		//this is round-robin
 		if (p != 0) {
 			m_snifferTrace(p);
 			m_promiscSnifferTrace(p);
@@ -631,6 +640,39 @@ void QbbNetDevice::PauseQueuesFor(uint32_t qIndex, uint32_t pauseUs) {
 	if (pauseUs > 0)
 		m_pauseForResumeEvent[qIndex] = Simulator::Schedule(MicroSeconds(pauseUs),
 		                                                    &QbbNetDevice::Resume, this, qIndex);
+}
+
+// 通用设施: 端口级定时暂停(独立于队列级 m_paused, 避免与基线 XON/XOFF 互踩):
+// 仅暂停数据队列 1..qCnt-1, 保留 q0 控制通道(PFC/CNP 发送不受阻, 防 RESUME 死锁);
+// pauseUs=0 视为立即解除(兜底, 防止调用方误传 0 造成永久暂停)
+void QbbNetDevice::PausePortFor (uint32_t pauseUs)
+{
+	if (pauseUs == 0)
+	{
+		ResumePort();
+		return;
+	}
+	for (uint32_t q = 1; q < qCnt; q++)
+		m_portPausedQ[q] = true;
+	if (m_portResumeEvent.IsRunning())
+		Simulator::Cancel(m_portResumeEvent);
+	m_portResumeEvent = Simulator::Schedule(MicroSeconds(pauseUs),
+	                                        &QbbNetDevice::ResumePort, this);
+}
+
+// 端口级暂停到期恢复(幂等, 不复用带断言的队列级 Resume)
+void QbbNetDevice::ResumePort (void)
+{
+	if (m_portResumeEvent.IsRunning())
+		Simulator::Cancel(m_portResumeEvent);
+	bool anyPaused = false;
+	for (uint32_t q = 1; q < qCnt; q++)
+	{
+		anyPaused = anyPaused || m_portPausedQ[q];
+		m_portPausedQ[q] = false;
+	}
+	if (anyPaused)
+		DequeueAndTransmit(); // 恢复后触发出队
 }
 
 // 通用设施: 设置接收钩子

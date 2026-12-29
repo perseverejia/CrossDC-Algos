@@ -79,6 +79,7 @@ private:
   void SendDirectedPfc(uint32_t srcNodeId, uint32_t dstIp, uint32_t pauseUs,
                        uint32_t ttl);
   bool SendViaRoute(uint32_t srcNodeId, Ptr<Packet> p, uint32_t dstIp);
+  void SendProbeDeferred(uint32_t nodeId, Ptr<Packet> p, uint32_t dstIp);
   void PeriodicSample();
   double ThBytes(uint32_t nodeId, uint32_t port) const; ///< 0.9 x min(headroom, bufferPool)
 

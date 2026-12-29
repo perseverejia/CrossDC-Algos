@@ -1099,11 +1099,15 @@ int main(int argc, char *argv[])
             // DCI 深缓冲等特殊需求由算法 InfraPolicy 声明,平台统一执行
             uint32_t headroomMultiplier = 3;
             uint64_t totalHeadroom = 0;
-            for (uint32_t j = 1; j < sw->GetNDevices(); j++)
+            // dev0 也纳入配置: 拓扑构建中交换机作为 src 时 dev0 是真实数据口,
+            // 跳过它会导致该口无 ECN/headroom(xoff=0), 阈值判定失真
+            for (uint32_t j = 0; j < sw->GetNDevices(); j++)
             {
                 for (uint32_t qu = 0; qu < 8; qu++)
                 {
                     Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(sw->GetDevice(j));
+                    if (!dev)
+                        continue;
                     // set ecn
                     uint64_t rate = dev->GetDataRate().GetBitRate();
                     NS_ASSERT_MSG(rate2kmin.find(rate) != rate2kmin.end(), "must set kmin for each link speed");
@@ -1118,9 +1122,14 @@ int main(int argc, char *argv[])
                 }
             }
             // 基线公式:bufferPool 不含 headroom 预留;ingressPool = bufferPool - headroom 总预留
-            sw->m_mmu->SetBufferPool(buffer_size * 1024 * 1024);
-            sw->m_mmu->SetIngressPool(buffer_size * 1024 * 1024 - totalHeadroom);
-            sw->m_mmu->SetEgressLosslessPool(buffer_size * 1024 * 1024);
+            // 注意:WAN 长链路(如 5ms x 100Gbps, headroom=3xBDP≈188MB/队列)的总预留可能超过
+            // bufferPool, 无符号减法会下溢导致 DT/admission 阈值失控, 此处 clamp 保底共享池
+            uint64_t poolBytes = (uint64_t)buffer_size * 1024 * 1024;
+            uint64_t ingressPoolBytes = (totalHeadroom < poolBytes) ? poolBytes - totalHeadroom
+                                                                    : poolBytes / 2;
+            sw->m_mmu->SetBufferPool(poolBytes);
+            sw->m_mmu->SetIngressPool(ingressPoolBytes);
+            sw->m_mmu->SetEgressLosslessPool(poolBytes);
             sw->m_mmu->node_id = sw->GetId();
         }
     }
