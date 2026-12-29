@@ -97,6 +97,12 @@ public:
   virtual void Receive (Ptr<Packet> p);
 
   /**
+   * 实际接收处理(Receive 的延迟版本):NicDelay 仅对主机节点生效,
+   * 模拟从物理链路到协议栈的网卡处理时延
+   */
+  void DoReceive (Ptr<Packet> p);
+
+  /**
    * Send a packet to the channel by putting it to the queue
    * of the corresponding priority class
    *
@@ -106,6 +112,12 @@ public:
    */
   virtual bool Send(Ptr<Packet> packet, const Address &dest, uint16_t protocolNumber);
   virtual bool SwitchSend (uint32_t qIndex, Ptr<Packet> packet, CustomHeader &ch);
+  // ===== 通用基础设施钩子(供上层机制挂载, 与具体机制无关) =====
+  // 通用接收钩子: 每个收包在基线处理前先交给回调; 回调返回 true 表示已消费, 不再走基线
+  // 典型用途: 单播 PFC(带暂停时长)分流/自定义控制包拦截等
+  void SetRxHook (Callback<bool, Ptr<NetDevice>, uint32_t, Ptr<Packet>, CustomHeader &> cb);
+  // 带时长的队列暂停(到时自动恢复), 与基线广播 PFC(等 XON)语义隔离
+  void PauseQueuesFor (uint32_t qIndex, uint32_t pauseUs);
   Address GetRemote (void) const;
   virtual void SetReceiveCallback (NetDevice::ReceiveCallback cb);
 
@@ -141,6 +153,13 @@ public:
    void TriggerTransmit(void);
 
 	void SendPfc(uint32_t qIndex, uint32_t type); // type: 0 = pause, 1 = resume
+
+	// ========== 长链路(WAN)端口标志:由 workload 拓扑解析显式设置 ==========
+	// 真值来源 = topology 文件第 3 行的长链路编号列表(如 "14" = 第 14 条链路);
+	// 取代各模块自判 channel delay > 100us 的旧方案(阈值去留由拓扑声明决定)
+	void SetWanPort(bool on) { m_wanPort = on; }
+	bool IsWanPort(void) const { return m_wanPort; }
+	bool m_wanPort;
 
 	TracedCallback<Ptr<const Packet>, uint32_t> m_traceEnqueue;
 	TracedCallback<Ptr<const Packet>, uint32_t> m_traceDequeue;
@@ -220,6 +239,9 @@ protected:
 
   /* RP parameters */
   EventId  m_nextSend;		//< The next send event
+  // 通用设施: 接收钩子 + 带时长暂停的定时恢复事件
+  Callback<bool, Ptr<NetDevice>, uint32_t, Ptr<Packet>, CustomHeader &> m_rxHook;
+  EventId  m_pauseForResumeEvent[qCnt]; //< PauseQueuesFor 的定时恢复事件(per queue)
   /* State variable for rate-limited queues */
 
   //qcn
@@ -234,6 +256,9 @@ protected:
   };
 
   std::vector<ECNAccount> *m_ecn_source;
+
+  // 网卡处理延迟(接收端,仅主机节点生效)
+  Time m_nicDelay;  // 从物理链路到协议栈的处理时延
 
 public:
 	Ptr<RdmaEgressQueue> m_rdmaEQ;

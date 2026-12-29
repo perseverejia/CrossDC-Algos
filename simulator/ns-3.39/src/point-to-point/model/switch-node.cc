@@ -227,6 +227,22 @@ void SwitchNode::ClearTable() {
 	m_rtTable.clear();
 }
 
+/**
+ * 设置交换机真实IP地址
+ * 用于反馈包的源IP地址
+ */
+void SwitchNode::SetSwitchRealIp(Ipv4Address ip) {
+	m_switchRealIp = ip;
+	NS_LOG_INFO("Switch " << GetId() << " real IP set to " << ip);
+}
+
+/**
+ * 获取交换机真实IP地址
+ */
+Ipv4Address SwitchNode::GetSwitchRealIp() const {
+	return m_switchRealIp;
+}
+
 // This function can only be called in switch mode
 bool SwitchNode::SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> packet, CustomHeader &ch) {
 	SendToDev(packet, ch);

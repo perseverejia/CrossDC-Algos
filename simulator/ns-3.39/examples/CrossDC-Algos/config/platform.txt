@@ -1,0 +1,95 @@
+# ================================================================================
+# CrossDC-Algos 平台公共配置(platform.txt)
+#
+# 本文件只包含平台与端点共享的键:
+#   - 拓扑/流量/输出文件、仿真时长、监控
+#   - 端点 RdmaHw 公共参数(端点型算法 1/3/4/7/10 透传 CcMode)
+#   - 交换机 MMU 公共配置(ECN/DT/headroom/缓冲)
+# 各算法私有键在 config/algos/<name>.txt,由算法 LoadConfig 解析;
+# 本文件中的算法私有键会被主函数丢弃(保持向后兼容)。
+# ================================================================================
+
+# ===== 基础配置 =====
+ENABLE_QCN 1
+PACKET_PAYLOAD_SIZE 1000
+SIMULATOR_STOP_TIME 2.0
+ERROR_RATE_PER_LINK 0.0000
+ENABLE_TRACE 1
+NIC_DELAY 0
+PAUSE_TIME 5
+
+# ===== 拓扑和流量文件 =====
+TOPOLOGY_FILE examples/CrossDC-Algos/config/topology/topology-motivation.txt
+QUERY_FLOW_FILE examples/CrossDC-Algos/config/query-flow/query-flow1.txt
+TRACE_FILE mix/trace.txt
+TRACE_OUTPUT_FILE mix/mix.tr
+
+# ===== Workload 参数 =====
+CDF_FILE_NAME examples/CrossDC-Algos/config/workload/Alistorage.txt
+LOAD 0.0
+START_TIME 0
+FLOW_LAUNCH_END_TIME 0.1
+QUERY_AUTO_STOP 1
+
+# ===== 端点 RdmaHw 公共参数(DCQCN 基线,端点型算法透传) =====
+ALPHA_RESUME_INTERVAL 1
+RATE_DECREASE_INTERVAL 4
+CLAMP_TARGET_RATE 0
+RP_TIMER 900
+EWMA_GAIN 0.00390625
+FAST_RECOVERY_TIMES 1
+DCQCN_BYTE_RECOVERY_ENABLED 0
+DCQCN_BYTE_RECOVERY_THRESHOLD 2097088
+RATE_AI 50Mb/s
+RATE_HAI 100Mb/s
+MIN_RATE 100Mb/s
+DCTCP_RATE_AI 1000Mb/s
+
+L2_CHUNK_SIZE 4000
+L2_ACK_INTERVAL 1
+L2_BACK_TO_ZERO 0
+
+HAS_WIN 1
+GLOBAL_T 1
+VAR_WIN 1
+FAST_REACT 1
+U_TARGET 0.95
+MI_THRESH 5
+INT_MULTI 1
+MULTI_RATE 0
+SAMPLE_FEEDBACK 0
+PINT_LOG_BASE 1.05
+PINT_PROB 1.0
+RATE_BOUND 1
+ACK_HIGH_PRIO 0
+LINK_DOWN 0 0 0
+
+# ===== PowerTCP 端点开关(ccMode=4 自动置 1) =====
+POWERTCP_ENABLED 0
+POWERTCP_DELAY 0
+
+# ===== ePFC(ccMode=17) 探测与速率控制(实现在 src/crossdc/model/epfc) =====
+# 运行: python3 run_single_workload_algo.py 17 ePFC; EPFC_ENABLED=0 或 ccMode!=17 时为完全基线行为
+# 普通交换机: 出口队列超 0.9xPFC 阈值后下一周期内按概率截取 [SIP,DIP] 生成 0xFB 探测包
+# DCI: 拦截销毁 0xFB, 四场景判定后发定向单播 0xFE(携带暂停时长)或本机端口控速
+EPFC_ENABLED 1
+EPFC_PERIOD_US 40
+EPFC_THRESHOLD_RATIO 0.9
+EPFC_PROBABILITY 0.1
+EPFC_RATE_ALPHA 0.25
+
+# ===== 交换机缓冲区配置 =====
+KMAX_MAP 4 25000000000 400 40000000000 640 50000000000 800 100000000000 1600
+KMIN_MAP 4 25000000000 100 40000000000 160 50000000000 200 100000000000 400
+PMAX_MAP 4 25000000000 0.2 40000000000 0.2 50000000000 0.2 100000000000 0.2
+BUFFER_SIZE 50
+# PFC 动态门限系数(1/8,与基线一致);
+# 入口池已归一到基线公式(ingressPool = bufferPool - headroom 总预留),
+# PFC_INGRESS_POOL_MB 不再参与 MMU 配置(键保留仅为向后兼容)
+# PFC_INGRESS_POOL_MB 9
+PFC_INGRESS_ALPHA 0.125
+
+# ===== 监控 =====
+BOTTLENECK_MON_INTERVAL 40000
+# 指定监控队列长度的交换机 ID 列表(空格分隔;为空则监控所有交换机)
+QLEN_MON_SWITCHES 8 9 10 11 12 13 14 15

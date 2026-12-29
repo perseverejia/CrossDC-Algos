@@ -7,6 +7,7 @@
 #include <ns3/custom-header.h>
 #include "qbb-net-device.h"
 #include <unordered_map>
+#include <cstdio>
 #include "pint.h"
 
 namespace ns3 {
@@ -79,6 +80,10 @@ public:
 
 	Ptr<Packet> GetNxtPacket(Ptr<RdmaQueuePair> qp); // get next packet to send, inc snd_nxt
 	void PktSent(Ptr<RdmaQueuePair> qp, Ptr<Packet> pkt, Time interframeGap);
+	bool UsesDcqcn() const; // 端点走 DCQCN 的 ccMode(含网侧型算法回落)
+	double m_txRateSampleInterval; // 逐流发送速率采样间隔(us),0 = 禁用
+	void SampleTxRate(Ptr<RdmaQueuePair> qp);   // 周期采样:按 snd_nxt 差值计算发送速率
+	static FILE *s_txRateFile;                  // TX RATE 落盘通道(nullptr = 不写文件)
 	void UpdateNextAvail(Ptr<RdmaQueuePair> qp, Time interframeGap, uint32_t pkt_size);
 	void ChangeRate(Ptr<RdmaQueuePair> qp, DataRate new_rate);
 	/******************************
@@ -90,6 +95,8 @@ public:
 	double m_rpgTimeReset;
 	double m_rateDecreaseInterval;
 	uint32_t m_rpgThreshold;
+	bool m_dcqcnByteRecoveryEnabled;      // 每满 per-QP payload 字节阈值后额外增速一次
+	uint64_t m_dcqcnByteRecoveryThreshold;
 	double m_alpha_resume_interval;
 	DataRate m_rai;		//< Rate of additive increase
 	DataRate m_rhai;		//< Rate of hyper-additive increase
@@ -110,7 +117,8 @@ public:
 
 	// Mellanox's version of rate increase
 	void RateIncEventTimerMlx(Ptr<RdmaQueuePair> q);
-	void RateIncEventMlx(Ptr<RdmaQueuePair> q);
+	void RateIncEventMlx(Ptr<RdmaQueuePair> q, uint32_t stage);
+	void RateIncByteCounterMlx(Ptr<RdmaQueuePair> q, uint32_t payloadBytes); // 按字节数触发额外增速(DcqcnByteRecovery)
 	void FastRecoveryMlx(Ptr<RdmaQueuePair> q);
 	void ActiveIncreaseMlx(Ptr<RdmaQueuePair> q);
 	void HyperIncreaseMlx(Ptr<RdmaQueuePair> q);

@@ -217,6 +217,11 @@ QbbNetDevice::GetTypeId(void)
 	                                  UintegerValue(5),
 	                                  MakeUintegerAccessor(&QbbNetDevice::m_pausetime),
 	                                  MakeUintegerChecker<uint32_t>())
+	                    .AddAttribute("NicDelay",
+	                                  "The processing delay of the NIC (from wire to protocol stack)",
+	                                  TimeValue(NanoSeconds(0)),
+	                                  MakeTimeAccessor(&QbbNetDevice::m_nicDelay),
+	                                  MakeTimeChecker())
 	                    .AddAttribute ("TxBeQueue",
 	                                   "A queue to use as the transmit queue in the device.",
 	                                   PointerValue (),
@@ -254,6 +259,8 @@ QbbNetDevice::QbbNetDevice()
 		dummy_paused[i] = false;
 		m_rdmaEQ->dummy_paused[i] = dummy_paused[i];
 	}
+	m_wanPort = false;           // 默认非长链路端口(workload 拓扑解析显式设置)
+	m_nicDelay = NanoSeconds(0); // 网卡处理延迟(仅主机节点生效)
 	hostDequeueIndex = 0;
 }
 
@@ -484,6 +491,25 @@ QbbNetDevice::Receive(Ptr<Packet> packet)
 {
 // std::cout << "receive" << std::endl;
 	NS_LOG_FUNCTION(this << packet);
+
+	// 网卡处理延迟仅主机节点生效:交换机是硬件转发(cut-through/store-forward),
+	// 无协议栈处理延迟;NIC_DELAY 全局属性不再作用于交换机端口。
+	// (否则每跳入口 +15us,RTT 地板 = 传播 + 15us×(2×跳数),多跳放大失真)
+	if (m_node->GetNodeType() == 0 && !m_nicDelay.IsZero() && !m_nicDelay.IsNegative()) {
+		// 有延迟,调度延迟执行(不阻塞当前流程)
+		Simulator::Schedule(m_nicDelay, &QbbNetDevice::DoReceive, this, packet);
+		return;
+	}
+
+	// 无延迟,直接处理
+	DoReceive(packet);
+}
+
+void
+QbbNetDevice::DoReceive(Ptr<Packet> packet)
+{
+// std::cout << "receive" << std::endl;
+	NS_LOG_FUNCTION(this << packet);
 	if (!m_linkUp) {
 		m_traceDrop(packet, 0);
 		return;
@@ -504,6 +530,9 @@ QbbNetDevice::Receive(Ptr<Packet> packet)
 	CustomHeader ch(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);
 	ch.getInt = 1; // parse INT header
 	packet->PeekHeader(ch);
+	// 通用接收钩子: 上层机制(单播 PFC 分流/自定义控制包拦截等)优先处理; 返回 true 表示已消费
+	if (!m_rxHook.IsNull() && m_rxHook(this, m_ifIndex, packet, ch))
+		return;
 	if (ch.l3Prot == 0xFE) { // PFC
 		if (!m_qbbEnabled) return;
 		unsigned qIndex = ch.pfc.qIndex;
@@ -592,6 +621,21 @@ bool QbbNetDevice::SwitchSend (uint32_t qIndex, Ptr<Packet> packet, CustomHeader
 	m_queue->Enqueue(packet, qIndex);
 	DequeueAndTransmit();
 	return true;
+}
+
+// 通用设施: 带时长的队列暂停(到时自动恢复), 与基线广播 PFC(等 XON)语义隔离
+void QbbNetDevice::PauseQueuesFor(uint32_t qIndex, uint32_t pauseUs) {
+	m_paused[qIndex] = true;
+	if (m_pauseForResumeEvent[qIndex].IsRunning())
+		Simulator::Cancel(m_pauseForResumeEvent[qIndex]);
+	if (pauseUs > 0)
+		m_pauseForResumeEvent[qIndex] = Simulator::Schedule(MicroSeconds(pauseUs),
+		                                                    &QbbNetDevice::Resume, this, qIndex);
+}
+
+// 通用设施: 设置接收钩子
+void QbbNetDevice::SetRxHook(Callback<bool, Ptr<NetDevice>, uint32_t, Ptr<Packet>, CustomHeader &> cb) {
+	m_rxHook = cb;
 }
 
 void QbbNetDevice::SendPfc(uint32_t qIndex, uint32_t type) {

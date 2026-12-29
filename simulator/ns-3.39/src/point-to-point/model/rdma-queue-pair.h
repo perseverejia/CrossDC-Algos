@@ -30,6 +30,7 @@ public:
 	Time m_nextAvail;	//< Soonest time of next send
 	uint32_t wp; // current window of packets
 	uint32_t lastPktSize;
+	uint32_t lastPayloadSize;
 	Callback<void> m_notifyAppFinish;
 
 // vamsi
@@ -52,6 +53,9 @@ public:
 		EventId m_eventDecreaseRate;
 		bool m_decrease_cnp_arrived; // indicate if CNP arrived in the last slot
 		uint32_t m_rpTimeStage;
+		uint32_t m_rpCountStage;      // 字节恢复计数器阶段(DcqcnByteRecovery)
+		uint64_t m_rpByteCount;       // 自上次增速事件的累计 payload 字节
+		bool m_byteRecoveryActive;    // 本次降速后是否启用字节恢复
 		EventId m_rpTimer;
 	} mlx;
 	struct {
@@ -69,6 +73,11 @@ public:
 			uint32_t incStage;
 		}hopState[IntHeader::maxHop];
 	} hp;
+	struct {
+		uint64_t lastSeq;   // TX RATE 采样:上次采样时的 snd_nxt
+		Time lastTime;      // TX RATE 采样:上次采样时刻
+		EventId m_eventId;  // TX RATE 采样:周期事件
+	} txRate;
 	struct {
 			uint32_t m_lastUpdateSeq;
 			DataRate m_curRate;
@@ -146,6 +155,7 @@ public:
 	int32_t m_milestone_rx;
 	uint32_t m_lastNACK;
 	EventId QcnTimerEvent; // if destroy this rxQp, remember to cancel this timer
+	uint64_t m_recv_bytes; // 累计按序接收的 payload 字节数(用于接收侧 goodput 统计)
 
 	static TypeId GetTypeId (void);
 	RdmaRxQueuePair();

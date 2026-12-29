@@ -85,6 +85,16 @@ TypeId RdmaHw::GetTypeId (void)
 	                                  UintegerValue(5),
 	                                  MakeUintegerAccessor(&RdmaHw::m_rpgThreshold),
 	                                  MakeUintegerChecker<uint32_t>())
+	                    .AddAttribute("DcqcnByteRecoveryEnabled",
+	                                  "Enable an additional DCQCN rate increase for each per-QP payload-byte threshold after a rate decrease.",
+	                                  BooleanValue(false),
+	                                  MakeBooleanAccessor(&RdmaHw::m_dcqcnByteRecoveryEnabled),
+	                                  MakeBooleanChecker())
+	                    .AddAttribute("DcqcnByteRecoveryThreshold",
+	                                  "Payload bytes sent per additional DCQCN rate-increase event.",
+	                                  UintegerValue(150 * 1024),
+	                                  MakeUintegerAccessor(&RdmaHw::m_dcqcnByteRecoveryThreshold),
+	                                  MakeUintegerChecker<uint64_t>(1))
 	                    .AddAttribute("AlphaResumInterval",
 	                                  "The interval of resuming alpha",
 	                                  DoubleValue(55.0),
@@ -177,11 +187,50 @@ TypeId RdmaHw::GetTypeId (void)
 	                                  MakeUintegerChecker<uint32_t>())
 	                    .AddAttribute("PowerTCPEnabled", "to enable PowerTCP", BooleanValue(false), MakeBooleanAccessor(&RdmaHw::PowerTCPEnabled), MakeBooleanChecker())
 	                    .AddAttribute("PowerTCPdelay", "to enable PowerTCP in delaymode", BooleanValue(false), MakeBooleanAccessor(&RdmaHw::PowerTCPdelay), MakeBooleanChecker())
+	                    .AddAttribute("TxRateSampleInterval",
+	                                  "TX rate sampling interval in microseconds. Set to 0 to disable.",
+	                                  DoubleValue(100.0),
+	                                  MakeDoubleAccessor(&RdmaHw::m_txRateSampleInterval),
+	                                  MakeDoubleChecker<double>(0.0))
 	                    ;
 	return tid;
 }
 
 RdmaHw::RdmaHw() {
+}
+
+bool RdmaHw::UsesDcqcn() const {
+	return m_cc_mode == 1 || m_cc_mode == 15 || m_cc_mode == 16 ||
+	       m_cc_mode == 17 || m_cc_mode == 18 || m_cc_mode == 19;
+}
+
+FILE *RdmaHw::s_txRateFile = nullptr; // 默认不落盘,主函数打开 results/txrate 文件后赋值
+
+void RdmaHw::SampleTxRate(Ptr<RdmaQueuePair> qp) {
+	if (qp == NULL || qp->IsFinished() || m_txRateSampleInterval <= 0) {
+		return;
+	}
+
+	Time now = Simulator::Now();
+	uint64_t curSeq = qp->snd_nxt;
+	uint64_t sentBytes = curSeq >= qp->txRate.lastSeq ? curSeq - qp->txRate.lastSeq : 0;
+	double dtSec = (now - qp->txRate.lastTime).GetSeconds();
+	double rateBps = dtSec > 0 ? static_cast<double>(sentBytes) * 8.0 / dtSec : 0.0;
+
+	if (s_txRateFile != nullptr) {
+		// 行格式与旧版 stdout 打点一致,复用 plot_tx_rate 解析
+		fprintf(s_txRateFile,
+		        "[TX RATE] Host %u sip %u dip %u sport %u dport %u pg %u txRate %.0fbps rt %.0fbps t %luns\n",
+		        m_node->GetId(), qp->sip.Get(), qp->dip.Get(),
+		        qp->sport, qp->dport, qp->m_pg,
+		        rateBps, (double)qp->mlx.m_targetRate.GetBitRate(),
+		        (unsigned long long)now.GetNanoSeconds());
+	}
+
+	qp->txRate.lastSeq = curSeq;
+	qp->txRate.lastTime = now;
+	qp->txRate.m_eventId = Simulator::Schedule(MicroSeconds(m_txRateSampleInterval),
+	                                            &RdmaHw::SampleTxRate, this, qp);
 }
 
 void RdmaHw::SetNode(Ptr<Node> node) {
@@ -274,6 +323,12 @@ void RdmaHw::AddQueuePair(uint64_t size, uint16_t pg, Ipv4Address sip, Ipv4Addre
 
 	// Notify Nic
 	m_nic[nic_idx].dev->NewQp(qp);
+	if (m_txRateSampleInterval > 0) {
+		qp->txRate.lastSeq = qp->snd_nxt;
+		qp->txRate.lastTime = Simulator::Now();
+		qp->txRate.m_eventId = Simulator::Schedule(MicroSeconds(m_txRateSampleInterval),
+		                                            &RdmaHw::SampleTxRate, this, qp);
+	}
 }
 
 void RdmaHw::DeleteQueuePair(Ptr<RdmaQueuePair> qp) {
@@ -330,6 +385,13 @@ int RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader &ch) {
 	rxQp->m_milestone_rx = m_ack_interval;
 
 	int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size);
+// 按序到达时累加接收字节(用于接收侧 goodput 统计)
+// x==1: 按序+需发ACK; x==5: 按序+无需ACK
+// x==2/x==4: 乱序(不累加,等重传补洞); x==3: 重复包(不累加)
+if (x == 1 || x == 5) {
+	rxQp->m_recv_bytes = std::max(rxQp->m_recv_bytes,
+	                            static_cast<uint64_t>(rxQp->ReceiverNextExpectedSeq));
+}
 	if (x == 1 || x == 2) { //generate ACK or NACK
 		qbbHeader seqh;
 		seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
@@ -568,6 +630,7 @@ Ptr<Packet> RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp) {
 	uint32_t payload_size = qp->GetBytesLeft();
 	if (m_mtu < payload_size)
 		payload_size = m_mtu;
+	qp->lastPayloadSize = payload_size;
 	Ptr<Packet> p = Create<Packet> (payload_size);
 	uint32_t sentBytes = qp->m_size - qp->GetBytesLeft();
 	uint32_t nic_idx = GetNicIdxOfQp(qp);
@@ -621,6 +684,9 @@ void RdmaHw::PktSent(Ptr<RdmaQueuePair> qp, Ptr<Packet> pkt, Time interframeGap)
 	uint32_t seq = qp->snd_nxt;
 	qp->rates[qp->snd_nxt] = Simulator::Now().GetNanoSeconds();
 	UpdateNextAvail(qp, interframeGap, pkt->GetSize());
+	if (UsesDcqcn()) { // DCQCN 端点:按发送字节数触发额外增速恢复
+		RateIncByteCounterMlx(qp, qp->lastPayloadSize);
+	}
 
 }
 
@@ -703,6 +769,8 @@ void RdmaHw::CheckRateDecreaseMlx(Ptr<RdmaQueuePair> q) {
 		q->m_rate = std::max(m_minRate, q->m_rate * (1 - q->mlx.m_alpha / 2));
 		// reset rate increase related things
 		q->mlx.m_rpTimeStage = 0;
+		q->mlx.m_rpByteCount = 0;
+		q->mlx.m_byteRecoveryActive = m_dcqcnByteRecoveryEnabled;
 		q->mlx.m_decrease_cnp_arrived = false;
 		Simulator::Cancel(q->mlx.m_rpTimer);
 		q->mlx.m_rpTimer = Simulator::Schedule(MicroSeconds(m_rpgTimeReset), &RdmaHw::RateIncEventTimerMlx, this, q);
@@ -717,17 +785,36 @@ void RdmaHw::ScheduleDecreaseRateMlx(Ptr<RdmaQueuePair> q, uint32_t delta) {
 
 void RdmaHw::RateIncEventTimerMlx(Ptr<RdmaQueuePair> q) {
 	q->mlx.m_rpTimer = Simulator::Schedule(MicroSeconds(m_rpgTimeReset), &RdmaHw::RateIncEventTimerMlx, this, q);
-	RateIncEventMlx(q);
+	RateIncEventMlx(q, q->mlx.m_rpTimeStage); // 基线顺序:先以当前 stage 触发,再递增
 	q->mlx.m_rpTimeStage++;
 }
-void RdmaHw::RateIncEventMlx(Ptr<RdmaQueuePair> q) {
+void RdmaHw::RateIncByteCounterMlx(Ptr<RdmaQueuePair> q, uint32_t payloadBytes) {
+	if (!m_dcqcnByteRecoveryEnabled || !q->mlx.m_byteRecoveryActive || payloadBytes == 0) {
+		return;
+	}
+	q->mlx.m_rpByteCount += payloadBytes;
+	while (q->mlx.m_rpByteCount >= m_dcqcnByteRecoveryThreshold) {
+		q->mlx.m_rpByteCount -= m_dcqcnByteRecoveryThreshold;
+		q->mlx.m_rpCountStage++;
+		RateIncEventMlx(q, q->mlx.m_rpCountStage);
+	}
+}
+void RdmaHw::RateIncEventMlx(Ptr<RdmaQueuePair> q, uint32_t stage) {
 	// check which increase phase: fast recovery, active increase, hyper increase
-	if (q->mlx.m_rpTimeStage < m_rpgThreshold) { // fast recovery
+	// 时间/字节双计数器融合:upper=max 判定是否仍在 fast recovery,
+	// lower=min 判定是否已进入 hyper;两者之间为 active。双计数器不同步时
+	// 恢复阶段不会来回倒退(否则 FastRecovery 反复归零)。
+	uint32_t upperStage = stage, lowerStage = stage;
+	if (m_dcqcnByteRecoveryEnabled && q->mlx.m_byteRecoveryActive) {
+		upperStage = std::max(q->mlx.m_rpTimeStage, q->mlx.m_rpCountStage);
+		lowerStage = std::min(q->mlx.m_rpTimeStage, q->mlx.m_rpCountStage);
+	}
+	if (upperStage < m_rpgThreshold) { // fast recovery
 		FastRecoveryMlx(q);
-	} else if (q->mlx.m_rpTimeStage == m_rpgThreshold) { // active increase
-		ActiveIncreaseMlx(q);
-	} else { // hyper increase
+	} else if (lowerStage > m_rpgThreshold) { // hyper increase
 		HyperIncreaseMlx(q);
+	} else { // active increase
+		ActiveIncreaseMlx(q);
 	}
 }
 
